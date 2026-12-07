@@ -1,6 +1,6 @@
 # PC Agent
 
-🇬🇧 English · 🇷🇺 [Русский](README.ru.md)
+**ENG** · [RU](README.ru.md)
 
 Control your Windows PC from your phone with plain-language commands, powered by a **local** LLM.
 No cloud, no subscriptions: the model runs on your own GPU through [Ollama](https://ollama.com),
