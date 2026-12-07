@@ -255,6 +255,26 @@ def ask_model(messages: list, tools: list) -> dict:
     return r.json()["message"]
 
 
+def parse_text_tool_calls(content: str, tools: dict) -> list:
+    """Иногда модель пишет вызов инструмента текстом (<tool_call>{...}</tool_call>) вместо tool_calls."""
+    calls, dec, i = [], json.JSONDecoder(), 0
+    known = set(tools) | {"report_missing"}
+    while (i := content.find("{", i)) != -1:
+        try:
+            obj, end = dec.raw_decode(content, i)
+        except json.JSONDecodeError:
+            i += 1
+            continue
+        i = end
+        if isinstance(obj, dict):
+            fn = obj["function"] if isinstance(obj.get("function"), dict) else obj
+            name = fn.get("name")
+            args = fn.get("arguments", fn.get("parameters", {}))
+            if name in known:
+                calls.append({"function": {"name": name, "arguments": args}})
+    return calls
+
+
 def handle_chat(text: str) -> dict:
     tools = REGISTRY.all()
     with HISTORY_LOCK:
@@ -271,6 +291,12 @@ def handle_chat(text: str) -> dict:
         return {"reply": f"Ошибка модели: {e}", "images": []}
 
     calls = msg.get("tool_calls") or []
+    if not calls:
+        calls = parse_text_tool_calls(msg.get("content") or "", tools)
+        if calls:
+            log.info("tool call recovered from text: %s", calls)
+        elif msg.get("content"):
+            log.info("model answered without tools: %s", msg["content"][:300])
     lines, images, done = [], [], []
 
     for call in calls:
@@ -293,6 +319,7 @@ def handle_chat(text: str) -> dict:
             continue
         log.info("run %s %s", name, args)
         res = run_tool(tool, args)
+        log.info("result %s: %s", name, res.get("text"))
         if res.get("text"):
             lines.append(res["text"])
         if res.get("image_b64"):
@@ -312,6 +339,7 @@ def handle_chat(text: str) -> dict:
                         "content": reply if not done else f"{reply} (вызвано: {', '.join(done)})"})
         del HISTORY[:-CFG["history_turns"] * 2]
 
+    log.info("reply: %s", reply[:300])
     return {"reply": reply, "images": images}
 
 
