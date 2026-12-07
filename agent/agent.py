@@ -229,7 +229,8 @@ SYSTEM_PROMPT = """Ты — агент, который управляет Window
 
 Правила:
 - Выполняй просьбы ТОЛЬКО через инструменты. Можно вызвать несколько инструментов за раз.
-- Если ни один инструмент не подходит — вызови report_missing. Не выдумывай инструменты.
+- Если ни один инструмент не подходит — ОБЯЗАТЕЛЬНО вызови report_missing (не отвечай просто
+  «не могу»): так запрос попадёт разработчику и функцию добавят. Не выдумывай инструменты.
 - КАЖДУЮ просьбу выполняй заново вызовом инструмента, даже если похожая уже была.
   Никогда не пиши «сделано» или «звук включён» без вызова инструмента — это обман пользователя.
 - Если просьба непонятна, коротко переспроси (без вызова инструментов).
@@ -299,6 +300,8 @@ def handle_chat(text: str) -> dict:
             log.info("tool call recovered from text: %s", calls)
         elif msg.get("content"):
             log.info("model answered without tools: %s", msg["content"][:300])
+            if re.search(r"нет (подходящего |такого )?(инструмента|функции)|не могу", msg["content"], re.I):
+                save_request(text, f"модель ответила: {msg['content'][:200]}")
     lines, images, done = [], [], []
     turn = [{"role": "user", "content": text}]
     if calls:
@@ -514,6 +517,26 @@ def warm_up_model():
         print(f" ⚠ Модель не загрузилась: {e}")
 
 
+def ensure_requirements():
+    """Доставить пакеты из requirements.txt, которых нет (нужно новым функциям)."""
+    import importlib.metadata as md
+    import subprocess
+    req = BASE / "requirements.txt"
+    missing = []
+    for line in req.read_text(encoding="utf-8").splitlines():
+        name = re.split(r"[<>=\[; ]", line.strip(), maxsplit=1)[0]
+        if not name or name.startswith("#"):
+            continue
+        try:
+            md.version(name)
+        except md.PackageNotFoundError:
+            missing.append(line.strip())
+    if missing:
+        print(f" Доставляю пакеты: {', '.join(missing)}", flush=True)
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing])
+        log.info("pip install %s -> %s", missing, r.returncode)
+
+
 def watch_self_updates():
     """Если agent.py заменили (обновление), выходим с кодом 3 — start.bat перезапустит агента."""
     import time
@@ -536,6 +559,7 @@ def watch_self_updates():
 
 
 if __name__ == "__main__":
+    ensure_requirements()
     threading.Thread(target=watch_self_updates, daemon=True).start()
     try:
         sys.stdout.reconfigure(encoding="utf-8")
