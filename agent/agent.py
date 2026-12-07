@@ -506,7 +506,29 @@ def warm_up_model():
         print(f" ⚠ Модель не загрузилась: {e}")
 
 
+def watch_self_updates():
+    """Если agent.py заменили (обновление), выходим с кодом 3 — start.bat перезапустит агента."""
+    import time
+    me = Path(__file__)
+    start_mtime = me.stat().st_mtime
+    while True:
+        time.sleep(3)
+        try:
+            if me.stat().st_mtime != start_mtime:
+                time.sleep(1)  # дать файлу дописаться
+                compile(me.read_text(encoding="utf-8"), str(me), "exec")  # не перезапускаться на битом файле
+                log.info("agent.py обновлён — перезапуск")
+                print("\n*** agent.py обновлён, перезапускаюсь ***\n", flush=True)
+                os._exit(3)
+        except SyntaxError as e:
+            log.error("новый agent.py с ошибкой, остаюсь на старой версии: %s", e)
+            start_mtime = me.stat().st_mtime
+        except OSError:
+            pass
+
+
 if __name__ == "__main__":
+    threading.Thread(target=watch_self_updates, daemon=True).start()
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
