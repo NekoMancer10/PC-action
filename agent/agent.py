@@ -249,7 +249,7 @@ def ask_model(messages: list, tools: list) -> dict:
             "keep_alive": CFG["keep_alive"],
             "options": {"temperature": 0.1},
         },
-        timeout=120,
+        timeout=(5, 120),  # 5 с на подключение к Ollama, 120 с на ответ
     )
     r.raise_for_status()
     return r.json()["message"]
@@ -264,8 +264,8 @@ def handle_chat(text: str) -> dict:
 
     try:
         msg = ask_model(messages, ollama_tool_specs(tools))
-    except requests.ConnectionError:
-        return {"reply": "Не могу достучаться до Ollama. Она запущена?", "images": []}
+    except (requests.ConnectionError, requests.Timeout):
+        return {"reply": "Не могу достучаться до Ollama. Она установлена и запущена?", "images": []}
     except Exception as e:
         log.error("model error: %s", traceback.format_exc())
         return {"reply": f"Ошибка модели: {e}", "images": []}
