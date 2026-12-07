@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+agent/config.json
+agent/logs/
+agent/requests/*.json
+agent/tools_rejected/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

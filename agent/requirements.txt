@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+requests
+pycaw
+comtypes
+psutil
+mss
+pillow

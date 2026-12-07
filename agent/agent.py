@@ -1,0 +1,431 @@
+"""
+PC Agent — локальный агент для управления ПК с телефона.
+
+Телефон шлёт текст -> агент спрашивает локальную модель (Ollama) -> модель
+выбирает инструмент из папки tools/ -> агент его выполняет и отвечает.
+
+Если подходящего инструмента нет, модель вызывает report_missing, и запрос
+сохраняется в requests/. Новые инструменты кладутся в tools_pending/ и
+начинают работать только после подтверждения из приложения.
+"""
+
+import base64
+import datetime as dt
+import importlib.util
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+sys.dont_write_bytecode = True  # не мусорить __pycache__ в папках с инструментами
+import threading
+import traceback
+from pathlib import Path
+
+import requests
+import uvicorn
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel
+
+BASE = Path(__file__).resolve().parent
+TOOLS_DIR = BASE / "tools"
+PENDING_DIR = BASE / "tools_pending"
+REJECTED_DIR = BASE / "tools_rejected"
+REQUESTS_DIR = BASE / "requests"
+LOGS_DIR = BASE / "logs"
+for d in (TOOLS_DIR, PENDING_DIR, REJECTED_DIR, REQUESTS_DIR, REQUESTS_DIR / "done", LOGS_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[
+        logging.FileHandler(LOGS_DIR / "agent.log", encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+log = logging.getLogger("agent")
+
+# ---------------------------------------------------------------- config
+
+DEFAULT_CONFIG = {
+    "host": "0.0.0.0",
+    "port": 8765,
+    "token": "",                      # заполняется при первом запуске
+    "ollama_url": "http://127.0.0.1:11434",
+    "model": "qwen3.5:9b",
+    "keep_alive": "3m",              # через сколько выгружать модель из видеопамяти
+    "history_turns": 6,              # сколько последних реплик помнить
+}
+
+
+def load_config() -> dict:
+    path = BASE / "config.json"
+    cfg = dict(DEFAULT_CONFIG)
+    if path.exists():
+        cfg.update(json.loads(path.read_text(encoding="utf-8")))
+    if not cfg["token"]:
+        import secrets
+        cfg["token"] = secrets.token_hex(4)  # 8 символов, удобно вводить на телефоне
+        path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg
+
+
+CFG = load_config()
+
+# ---------------------------------------------------------------- tools
+
+
+class ToolRegistry:
+    """Загружает инструменты из tools/*.py. Перечитывает файл, если он изменился.
+
+    Формат файла инструмента:
+        TOOLS = [
+            {
+                "name": "set_volume",
+                "description": "Установить громкость в процентах",
+                "parameters": {"type": "object", "properties": {...}, "required": [...]},
+                "run": set_volume,   # функция, принимает аргументы из parameters
+            },
+        ]
+    run() возвращает строку или dict {"text": ..., "image_b64": ...}.
+    """
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self._cache: dict[str, tuple[float, list]] = {}
+        self.errors: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def load_file(path: Path) -> list:
+        spec = importlib.util.spec_from_file_location(f"pcagent_tool_{path.stem}", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tools = getattr(mod, "TOOLS", None)
+        if not isinstance(tools, list):
+            raise ValueError("в файле нет списка TOOLS")
+        for t in tools:
+            for key in ("name", "description", "parameters", "run"):
+                if key not in t:
+                    raise ValueError(f"у инструмента нет поля '{key}'")
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,63}", t["name"]):
+                raise ValueError(f"плохое имя инструмента: {t['name']}")
+        return tools
+
+    def all(self) -> dict[str, dict]:
+        with self._lock:
+            found = {}
+            seen = set()
+            for path in sorted(self.folder.glob("*.py")):
+                if path.name.startswith("_"):
+                    continue
+                seen.add(path.name)
+                mtime = path.stat().st_mtime
+                cached = self._cache.get(path.name)
+                if not cached or cached[0] != mtime:
+                    try:
+                        self._cache[path.name] = (mtime, self.load_file(path))
+                        self.errors.pop(path.name, None)
+                        log.info("loaded tools from %s", path.name)
+                    except Exception as e:
+                        self._cache[path.name] = (mtime, [])  # не перечитывать, пока файл не изменят
+                        self.errors[path.name] = f"{type(e).__name__}: {e}"
+                        log.error("failed to load %s: %s", path.name, e)
+                for t in self._cache[path.name][1]:
+                    found[t["name"]] = {**t, "_file": path.name}
+            for name in list(self._cache):
+                if name not in seen:
+                    self._cache.pop(name)
+                    self.errors.pop(name, None)
+            return found
+
+
+REGISTRY = ToolRegistry(TOOLS_DIR)
+
+REPORT_MISSING = {
+    "type": "function",
+    "function": {
+        "name": "report_missing",
+        "description": (
+            "Вызови, если НИ ОДИН другой инструмент не подходит для просьбы пользователя. "
+            "Опиши коротко, какая функция нужна."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "needed_function": {
+                    "type": "string",
+                    "description": "Какая функция нужна, одним предложением по-русски",
+                }
+            },
+            "required": ["needed_function"],
+        },
+    },
+}
+
+
+def ollama_tool_specs(tools: dict) -> list:
+    specs = [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"],
+            },
+        }
+        for t in tools.values()
+    ]
+    specs.append(REPORT_MISSING)
+    return specs
+
+
+def save_request(user_text: str, needed: str) -> str:
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = REQUESTS_DIR / f"{stamp}.json"
+    path.write_text(
+        json.dumps(
+            {"time": dt.datetime.now().isoformat(timespec="seconds"),
+             "user_text": user_text, "needed_function": needed, "status": "new"},
+            ensure_ascii=False, indent=2,
+        ),
+        encoding="utf-8",
+    )
+    log.info("saved missing-function request %s: %s", path.name, needed)
+    return path.name
+
+
+def run_tool(tool: dict, args: dict) -> dict:
+    try:
+        result = tool["run"](**(args or {}))
+    except TypeError as e:
+        return {"ok": False, "text": f"Неверные параметры для {tool['name']}: {e}"}
+    except Exception as e:
+        log.error("tool %s failed:\n%s", tool["name"], traceback.format_exc())
+        return {"ok": False, "text": f"Ошибка в {tool['name']}: {e}"}
+    if isinstance(result, dict):
+        return {"ok": True, **result}
+    return {"ok": True, "text": str(result)}
+
+
+# ---------------------------------------------------------------- model
+
+SYSTEM_PROMPT = """Ты — агент, который управляет Windows-компьютером пользователя.
+Пользователь пишет с телефона короткие просьбы на русском.
+
+Правила:
+- Выполняй просьбы ТОЛЬКО через инструменты. Можно вызвать несколько инструментов за раз.
+- Если ни один инструмент не подходит — вызови report_missing. Не выдумывай инструменты.
+- Если просьба непонятна, коротко переспроси (без вызова инструментов).
+- Отвечай очень коротко, по-русски."""
+
+HISTORY: list[dict] = []
+HISTORY_LOCK = threading.Lock()
+
+
+def ask_model(messages: list, tools: list) -> dict:
+    r = requests.post(
+        f"{CFG['ollama_url']}/api/chat",
+        json={
+            "model": CFG["model"],
+            "messages": messages,
+            "tools": tools,
+            "stream": False,
+            "think": False,
+            "keep_alive": CFG["keep_alive"],
+            "options": {"temperature": 0.1},
+        },
+        timeout=120,
+    )
+    r.raise_for_status()
+    return r.json()["message"]
+
+
+def handle_chat(text: str) -> dict:
+    tools = REGISTRY.all()
+    with HISTORY_LOCK:
+        history = list(HISTORY[-CFG["history_turns"] * 2:])
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history,
+                {"role": "user", "content": text}]
+
+    try:
+        msg = ask_model(messages, ollama_tool_specs(tools))
+    except requests.ConnectionError:
+        return {"reply": "Не могу достучаться до Ollama. Она запущена?", "images": []}
+    except Exception as e:
+        log.error("model error: %s", traceback.format_exc())
+        return {"reply": f"Ошибка модели: {e}", "images": []}
+
+    calls = msg.get("tool_calls") or []
+    lines, images, done = [], [], []
+
+    for call in calls:
+        fn = call.get("function", {})
+        name = fn.get("name", "")
+        args = fn.get("arguments") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {}
+        if name == "report_missing":
+            save_request(text, args.get("needed_function", text))
+            lines.append("Увы, но такой функции нет. Записал запрос — добавлю её.")
+            continue
+        tool = tools.get(name)
+        if not tool:
+            save_request(text, f"модель попросила несуществующий инструмент {name}")
+            lines.append("Увы, но такой функции нет. Записал запрос — добавлю её.")
+            continue
+        log.info("run %s %s", name, args)
+        res = run_tool(tool, args)
+        if res.get("text"):
+            lines.append(res["text"])
+        if res.get("image_b64"):
+            images.append(res["image_b64"])
+        done.append(name)
+        if res.get("after"):
+            threading.Timer(1.5, res["after"]).start()
+
+    if not calls:
+        reply = (msg.get("content") or "").strip() or "Не понял, повторите?"
+    else:
+        reply = "\n".join(dict.fromkeys(lines)) or "Готово."
+
+    with HISTORY_LOCK:
+        HISTORY.append({"role": "user", "content": text})
+        HISTORY.append({"role": "assistant",
+                        "content": reply if not done else f"{reply} (вызвано: {', '.join(done)})"})
+        del HISTORY[:-CFG["history_turns"] * 2]
+
+    return {"reply": reply, "images": images}
+
+
+# ---------------------------------------------------------------- API
+
+app = FastAPI(title="PC Agent")
+
+
+def check_token(x_token: str = Header(default="")):
+    if x_token != CFG["token"]:
+        raise HTTPException(status_code=401, detail="bad token")
+
+
+class ChatIn(BaseModel):
+    text: str
+
+
+class RunIn(BaseModel):
+    tool: str
+    args: dict = {}
+
+
+class FileIn(BaseModel):
+    file: str
+
+
+def safe_name(name: str) -> str:
+    name = os.path.basename(name)
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+\.py", name):
+        raise HTTPException(400, "bad file name")
+    return name
+
+
+def describe_pending() -> list:
+    items = []
+    for path in sorted(PENDING_DIR.glob("*.py")):
+        try:
+            tools = ToolRegistry.load_file(path)
+            items.append({"file": path.name,
+                          "tools": [{"name": t["name"], "description": t["description"]} for t in tools],
+                          "error": None})
+        except Exception as e:
+            items.append({"file": path.name, "tools": [], "error": f"{type(e).__name__}: {e}"})
+    return items
+
+
+@app.get("/ping")
+def ping():
+    return {"ok": True}
+
+
+@app.get("/status", dependencies=[Depends(check_token)])
+def status():
+    tools = REGISTRY.all()
+    return {
+        "model": CFG["model"],
+        "tools": [{"name": t["name"], "description": t["description"]} for t in tools.values()],
+        "broken": REGISTRY.errors,
+        "pending": describe_pending(),
+        "open_requests": len(list(REQUESTS_DIR.glob("*.json"))),
+    }
+
+
+@app.post("/chat", dependencies=[Depends(check_token)])
+def chat(body: ChatIn):
+    log.info("chat: %s", body.text)
+    return handle_chat(body.text.strip()[:500])
+
+
+@app.post("/run", dependencies=[Depends(check_token)])
+def run(body: RunIn):
+    """Быстрые кнопки в приложении: вызвать инструмент напрямую, без модели."""
+    tool = REGISTRY.all().get(body.tool)
+    if not tool:
+        raise HTTPException(404, "no such tool")
+    res = run_tool(tool, body.args)
+    if res.get("after"):
+        threading.Timer(1.5, res.pop("after")).start()
+    return {"reply": res.get("text", "Готово."), "images": [res["image_b64"]] if res.get("image_b64") else []}
+
+
+@app.post("/approve", dependencies=[Depends(check_token)])
+def approve(body: FileIn):
+    name = safe_name(body.file)
+    src = PENDING_DIR / name
+    if not src.exists():
+        raise HTTPException(404, "no such pending file")
+    try:
+        ToolRegistry.load_file(src)
+    except Exception as e:
+        return {"ok": False, "reply": f"Файл не загружается: {e}"}
+    shutil.move(str(src), str(TOOLS_DIR / name))
+    log.info("approved %s", name)
+    return {"ok": True, "reply": f"Функция {name} включена."}
+
+
+@app.post("/reject", dependencies=[Depends(check_token)])
+def reject(body: FileIn):
+    name = safe_name(body.file)
+    src = PENDING_DIR / name
+    if not src.exists():
+        raise HTTPException(404, "no such pending file")
+    shutil.move(str(src), str(REJECTED_DIR / name))
+    log.info("rejected %s", name)
+    return {"ok": True, "reply": f"Функция {name} отклонена."}
+
+
+def local_ips() -> list[str]:
+    import socket
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    return sorted(ips) or ["127.0.0.1"]
+
+
+if __name__ == "__main__":
+    print("=" * 50)
+    print(" PC Agent запущен")
+    for ip in local_ips():
+        print(f" Адрес для приложения: http://{ip}:{CFG['port']}")
+    print(f" Код доступа:          {CFG['token']}")
+    print(f" Модель:               {CFG['model']}")
+    print("=" * 50)
+    uvicorn.run(app, host=CFG["host"], port=CFG["port"], log_level="warning")
