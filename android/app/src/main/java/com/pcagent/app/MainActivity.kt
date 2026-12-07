@@ -25,7 +25,9 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.google.zxing.integration.android.IntentIntegrator
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -53,6 +55,7 @@ class MainActivity : Activity() {
     private lateinit var pinHint: TextView
 
     private var locked = true
+    private var scanning = false
     private var failedPins = 0
     private var lockedUntil = 0L
 
@@ -67,7 +70,12 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("pcagent", Context.MODE_PRIVATE)
+        installCrashReporter()
         setContentView(buildUi())
+        prefs.getString("last_crash", null)?.let {
+            addBubble("⚠ В прошлый раз приложение упало. Скопируйте текст ниже и пришлите Claude:\n\n$it", false)
+            prefs.edit().remove("last_crash").apply()
+        }
         if (serverUrl().isEmpty()) showSettings()
     }
 
@@ -78,13 +86,22 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
-        locked = true  // свернули приложение — при возврате снова спросить PIN
+        if (!scanning) locked = true  // свернули приложение — при возврате снова спросить PIN
     }
 
     private fun unlockedResume() {
         locked = false
         lockView.visibility = View.GONE
         if (serverUrl().isNotEmpty()) refreshStatus()
+    }
+
+    private fun installCrashReporter() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            val trace = android.util.Log.getStackTraceString(e).take(3000)
+            prefs.edit().putString("last_crash", trace).commit()
+            previous?.uncaughtException(thread, e)
+        }
     }
 
     // ================================================================ UI
@@ -390,24 +407,23 @@ class MainActivity : Activity() {
     // ================================================================ QR
 
     private fun startScan() {
-        IntentIntegrator(this)
-            .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-            .setPrompt("Наведите на QR-код в окне агента на ПК")
-            .setBeepEnabled(false)
-            .setOrientationLocked(false)
-            .initiateScan()
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+        scanning = true
+        GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { barcode ->
+                scanning = false
+                onQrScanned(barcode.rawValue ?: "")
+            }
+            .addOnCanceledListener { scanning = false }
+            .addOnFailureListener { e ->
+                scanning = false
+                addBubble("⚠ Сканер не запустился: ${e.message}", false)
+            }
     }
 
-    @Deprecated("Activity result API")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
-        if (result == null) {
-            @Suppress("DEPRECATION")
-            super.onActivityResult(requestCode, resultCode, data)
-            return
-        }
-        locked = false  // сканер — наш же экран, PIN заново не спрашиваем
-        val raw = result.contents ?: return
+    private fun onQrScanned(raw: String) {
         try {
             val json = JSONObject(raw)
             if (json.optString("app") != "pcagent") throw IllegalArgumentException()

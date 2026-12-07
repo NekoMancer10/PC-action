@@ -31,6 +31,6 @@ android {
 }
 
 dependencies {
-    // Сканер QR-кодов (камера + распознавание)
-    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Сканер QR-кодов от Google Play Services: без разрешения на камеру, работает на любом телефоне с Google
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }
