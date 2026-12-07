@@ -83,5 +83,6 @@ TOOLS = [
      "parameters": {"type": "object",
                     "properties": {"name": {"type": "string", "description": "Название программы"}},
                     "required": ["name"]},
-     "run": close_app},
+     "run": close_app,
+     "confirm": "Закрыть программу «{name}»"},
 ]

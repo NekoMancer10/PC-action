@@ -334,6 +334,42 @@ class MainActivity : Activity() {
         chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
+    /** Кнопки «Да / Нет» под вопросом агента для опасных действий. */
+    private fun addConfirmButtons(id: String) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START
+        }
+        val no = Button(this).apply {
+            text = "Нет"
+            isAllCaps = false
+            setTextColor(textMain)
+            background = rounded(card)
+        }
+        val yes = Button(this).apply {
+            text = "Да, выполнить"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = rounded(accent)
+        }
+        fun answer(ok: Boolean) {
+            yes.isEnabled = false
+            no.isEnabled = false
+            inBackground {
+                val res = http("POST", "/confirm", JSONObject().put("id", id).put("yes", ok))
+                runOnUiThread { addBubble(res.optString("reply"), false, res.optJSONArray("images")) }
+            }
+        }
+        no.setOnClickListener { answer(false) }
+        yes.setOnClickListener { answer(true) }
+        row.addView(no, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { rightMargin = dp(8) })
+        row.addView(yes, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)))
+        chatBox.addView(row, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+        chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
     private fun renderPending(pending: JSONArray) {
         pendingBox.removeAllViews()
         for (i in 0 until pending.length()) {
@@ -611,6 +647,11 @@ class MainActivity : Activity() {
             val res = http("POST", "/chat", JSONObject().put("text", text))
             runOnUiThread {
                 addBubble(res.optString("reply"), false, res.optJSONArray("images"))
+                val confirms = res.optJSONArray("confirm") ?: JSONArray()
+                for (i in 0 until confirms.length()) {
+                    val c = confirms.getJSONObject(i)
+                    addConfirmButtons(c.getString("id"))
+                }
                 setBusy(false)
             }
             runOnUiThread { refreshStatus() }

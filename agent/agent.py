@@ -231,10 +231,15 @@ SYSTEM_PROMPT = """Ты — агент, который управляет Window
 - Выполняй просьбы ТОЛЬКО через инструменты. Можно вызвать несколько инструментов за раз.
 - Если ни один инструмент не подходит — ОБЯЗАТЕЛЬНО вызови report_missing (не отвечай просто
   «не могу»): так запрос попадёт разработчику и функцию добавят. Не выдумывай инструменты.
+- Вызывай инструмент, только если просьба ТОЧНО совпадает с его описанием. Не подбирай
+  «похожий» инструмент: если сомневаешься — report_missing или переспроси.
 - КАЖДУЮ просьбу выполняй заново вызовом инструмента, даже если похожая уже была.
   Никогда не пиши «сделано» или «звук включён» без вызова инструмента — это обман пользователя.
 - Если просьба непонятна, коротко переспроси (без вызова инструментов).
 - Отвечай очень коротко, по-русски."""
+
+CONFIRMS: dict[str, dict] = {}   # id -> {"tool", "args", "time"}: действия, ждущие «Да» в приложении
+CONFIRM_TTL = 120  # секунд
 
 TURNS: list[list[dict]] = []  # последние ходы: [user, assistant(tool_calls), tool, ...]
 HISTORY_LOCK = threading.Lock()
@@ -302,7 +307,7 @@ def handle_chat(text: str) -> dict:
             log.info("model answered without tools: %s", msg["content"][:300])
             if re.search(r"нет (подходящего |такого )?(инструмента|функции)|не могу", msg["content"], re.I):
                 save_request(text, f"модель ответила: {msg['content'][:200]}")
-    lines, images, done = [], [], []
+    lines, images, done, confirms = [], [], [], []
     turn = [{"role": "user", "content": text}]
     if calls:
         turn.append({"role": "assistant", "content": "",
@@ -326,6 +331,19 @@ def handle_chat(text: str) -> dict:
         if not tool:
             save_request(text, f"модель попросила несуществующий инструмент {name}")
             lines.append("Увы, но такой функции нет. Записал запрос — добавлю её.")
+            continue
+        if tool.get("confirm"):
+            import secrets
+            cid = secrets.token_hex(4)
+            try:
+                question = tool["confirm"].format(**args)
+            except Exception:
+                question = tool["description"] + "?"
+            CONFIRMS[cid] = {"tool": name, "args": args, "time": dt.datetime.now()}
+            confirms.append({"id": cid, "text": question})
+            lines.append(f"❓ {question}?")
+            log.info("needs confirm %s %s %s", cid, name, args)
+            turn.append({"role": "tool", "content": "Ждёт подтверждения пользователя."})
             continue
         log.info("run %s %s", name, args)
         res = run_tool(tool, args)
@@ -351,7 +369,7 @@ def handle_chat(text: str) -> dict:
         del TURNS[:-CFG["history_turns"]]
 
     log.info("reply: %s", reply[:300])
-    return {"reply": reply, "images": images}
+    return {"reply": reply, "images": images, "confirm": confirms}
 
 
 # ---------------------------------------------------------------- API
@@ -372,6 +390,11 @@ class ChatIn(BaseModel):
 class RunIn(BaseModel):
     tool: str
     args: dict = {}
+
+
+class ConfirmIn(BaseModel):
+    id: str
+    yes: bool
 
 
 class FileIn(BaseModel):
@@ -428,6 +451,24 @@ def run(body: RunIn):
     if not tool:
         raise HTTPException(404, "no such tool")
     res = run_tool(tool, body.args)
+    if res.get("after"):
+        threading.Timer(1.5, res.pop("after")).start()
+    return {"reply": res.get("text", "Готово."), "images": [res["image_b64"]] if res.get("image_b64") else []}
+
+
+@app.post("/confirm", dependencies=[Depends(check_token)])
+def confirm(body: ConfirmIn):
+    item = CONFIRMS.pop(body.id, None)
+    if not item or (dt.datetime.now() - item["time"]).total_seconds() > CONFIRM_TTL:
+        return {"reply": "Подтверждение устарело, повторите команду.", "images": []}
+    if not body.yes:
+        log.info("confirm %s declined", body.id)
+        return {"reply": "Отменено.", "images": []}
+    tool = REGISTRY.all().get(item["tool"])
+    if not tool:
+        return {"reply": "Функция больше недоступна.", "images": []}
+    log.info("confirmed run %s %s", item["tool"], item["args"])
+    res = run_tool(tool, item["args"])
     if res.get("after"):
         threading.Timer(1.5, res.pop("after")).start()
     return {"reply": res.get("text", "Готово."), "images": [res["image_b64"]] if res.get("image_b64") else []}
