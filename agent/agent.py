@@ -454,7 +454,9 @@ def run(body: RunIn):
     tool = REGISTRY.all().get(body.tool)
     if not tool:
         raise HTTPException(404, "no such tool")
+    log.info("button %s %s", body.tool, body.args)
     res = run_tool(tool, body.args)
+    log.info("result %s: %s", body.tool, res.get("text"))
     if res.get("after"):
         threading.Timer(1.5, res.pop("after")).start()
     return {"reply": res.get("text", "Готово."), "images": [res["image_b64"]] if res.get("image_b64") else []}
