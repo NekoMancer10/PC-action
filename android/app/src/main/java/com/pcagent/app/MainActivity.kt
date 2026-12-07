@@ -3,6 +3,7 @@ package com.pcagent.app
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -18,17 +19,23 @@ import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.google.zxing.integration.android.IntentIntegrator
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.Executors
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 class MainActivity : Activity() {
 
@@ -41,6 +48,13 @@ class MainActivity : Activity() {
     private lateinit var chatScroll: ScrollView
     private lateinit var input: EditText
     private lateinit var sendBtn: Button
+    private lateinit var lockView: LinearLayout
+    private lateinit var pinField: EditText
+    private lateinit var pinHint: TextView
+
+    private var locked = true
+    private var failedPins = 0
+    private var lockedUntil = 0L
 
     // ---- цвета
     private val bg = Color.parseColor("#121212")
@@ -59,7 +73,18 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (::statusView.isInitialized && serverUrl().isNotEmpty()) refreshStatus()
+        if (hasPin() && locked) showLock() else unlockedResume()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        locked = true  // свернули приложение — при возврате снова спросить PIN
+    }
+
+    private fun unlockedResume() {
+        locked = false
+        lockView.visibility = View.GONE
+        if (serverUrl().isNotEmpty()) refreshStatus()
     }
 
     // ================================================================ UI
@@ -70,11 +95,12 @@ class MainActivity : Activity() {
         GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
 
     private fun buildUi(): View {
+        val frame = FrameLayout(this).apply { setBackgroundColor(bg) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
         }
-        root.setOnApplyWindowInsetsListener { v, insets ->
+        frame.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
                 val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
                 v.setPadding(b.left, b.top, b.right, b.bottom)
@@ -187,7 +213,63 @@ class MainActivity : Activity() {
         root.addView(inputRow)
 
         addBubble("Напишите, что сделать с компьютером: «поставь на паузу», «громкость 30», «выключи через час».", false)
-        return root
+        frame.addView(root, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        frame.addView(buildLockView(), FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        return frame
+    }
+
+    private fun buildLockView(): View {
+        lockView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(bg)
+            isClickable = true  // перехватывает нажатия, пока заблокировано
+            visibility = View.GONE
+            setPadding(dp(40), 0, dp(40), 0)
+        }
+        lockView.addView(TextView(this).apply {
+            text = "🔒"
+            textSize = 48f
+            gravity = Gravity.CENTER
+        })
+        pinHint = TextView(this).apply {
+            text = "Введите PIN"
+            textSize = 18f
+            setTextColor(textMain)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        lockView.addView(pinHint)
+        pinField = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            gravity = Gravity.CENTER
+            textSize = 24f
+            setTextColor(textMain)
+            background = rounded(card, 22)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) { tryUnlock(); true } else false
+            }
+        }
+        lockView.addView(pinField, LinearLayout.LayoutParams(dp(200), LinearLayout.LayoutParams.WRAP_CONTENT))
+        lockView.addView(Button(this).apply {
+            text = "Войти"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = rounded(accent, 22)
+            setOnClickListener { tryUnlock() }
+        }, LinearLayout.LayoutParams(dp(200), dp(48)).apply { topMargin = dp(12) })
+        lockView.addView(TextView(this).apply {
+            text = "Забыли PIN? Отвязать телефон"
+            setTextColor(textDim)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(24), 0, 0)
+            setOnClickListener { confirmUnpair() }
+        })
+        return lockView
     }
 
     private fun smallButton(label: String, big: Boolean = false, onClick: () -> Unit): Button =
@@ -285,37 +367,155 @@ class MainActivity : Activity() {
     }
 
     private fun showSettings() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
+        val paired = serverUrl().isNotEmpty()
+        val items = mutableListOf("📷 Сканировать QR с ПК")
+        if (paired) {
+            items += if (hasPin()) "🔢 Сменить PIN" else "🔢 Установить PIN"
+            items += "❌ Отвязать телефон"
         }
-        val urlField = EditText(this).apply {
-            hint = "http://192.168.1.50:8765"
-            setText(serverUrl())
-            inputType = InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val tokenField = EditText(this).apply {
-            hint = "Код доступа"
-            setText(prefs.getString("token", ""))
-        }
-        box.addView(TextView(this).apply { text = "Адрес агента (показан в окне агента на ПК)" })
-        box.addView(urlField)
-        box.addView(TextView(this).apply { text = "Код доступа" })
-        box.addView(tokenField)
         AlertDialog.Builder(this)
-            .setTitle("Подключение к ПК")
-            .setView(box)
-            .setPositiveButton("Сохранить") { _, _ ->
-                var url = urlField.text.toString().trim().trimEnd('/')
-                if (url.isNotEmpty() && !url.startsWith("http")) url = "http://$url"
-                prefs.edit()
-                    .putString("url", url)
-                    .putString("token", tokenField.text.toString().trim())
-                    .apply()
-                refreshStatus()
+            .setTitle(if (paired) "Подключено: ${serverUrl()}" else "Подключение к ПК")
+            .setItems(items.toTypedArray()) { _, which ->
+                val item = items[which]
+                when {
+                    item.startsWith("📷") -> startScan()
+                    item.startsWith("🔢") -> askNewPin()
+                    item.startsWith("❌") -> confirmUnpair()
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    // ================================================================ QR
+
+    private fun startScan() {
+        IntentIntegrator(this)
+            .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+            .setPrompt("Наведите на QR-код в окне агента на ПК")
+            .setBeepEnabled(false)
+            .setOrientationLocked(false)
+            .initiateScan()
+    }
+
+    @Deprecated("Activity result API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+        if (result == null) {
+            @Suppress("DEPRECATION")
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        locked = false  // сканер — наш же экран, PIN заново не спрашиваем
+        val raw = result.contents ?: return
+        try {
+            val json = JSONObject(raw)
+            if (json.optString("app") != "pcagent") throw IllegalArgumentException()
+            val url = json.getString("url").trimEnd('/')
+            val key = json.getString("key")
+            prefs.edit().putString("url", url).putString("key", key).remove("token").apply()
+            addBubble("✅ Подключено к $url", false)
+            if (!hasPin()) askNewPin() else refreshStatus()
+        } catch (e: Exception) {
+            addBubble("⚠ Это не QR-код PC Agent.", false)
+        }
+    }
+
+    private fun confirmUnpair() {
+        AlertDialog.Builder(this)
+            .setTitle("Отвязать телефон?")
+            .setMessage("Удалятся ключ и PIN. Чтобы подключиться снова, нужно будет отсканировать QR с ПК.")
+            .setPositiveButton("Отвязать") { _, _ ->
+                prefs.edit().clear().apply()
+                chatBox.removeAllViews()
+                pendingBox.removeAllViews()
+                statusView.text = "не подключено"
+                unlockedResume()
+                showSettings()
             }
             .setNegativeButton("Отмена", null)
             .show()
+    }
+
+    // ================================================================ PIN
+
+    private fun hasPin() = !prefs.getString("pin_hash", null).isNullOrEmpty()
+
+    private fun hashPin(pin: String, salt: ByteArray): String {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, 20_000, 256)
+        val hash = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        return Base64.encodeToString(hash, Base64.NO_WRAP)
+    }
+
+    private fun askNewPin() {
+        val field = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            hint = "4–8 цифр"
+        }
+        val repeat = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            hint = "Ещё раз"
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(field)
+            addView(repeat)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Придумайте PIN для входа в приложение")
+            .setView(box)
+            .setCancelable(false)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val pin = field.text.toString()
+                when {
+                    pin.length !in 4..8 -> { addBubble("⚠ PIN должен быть 4–8 цифр.", false); askNewPin() }
+                    pin != repeat.text.toString() -> { addBubble("⚠ PIN не совпал.", false); askNewPin() }
+                    else -> {
+                        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                        prefs.edit()
+                            .putString("pin_salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+                            .putString("pin_hash", hashPin(pin, salt))
+                            .apply()
+                        addBubble("🔢 PIN сохранён.", false)
+                        refreshStatus()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showLock() {
+        lockView.visibility = View.VISIBLE
+        pinField.setText("")
+        pinHint.text = "Введите PIN"
+        pinField.requestFocus()
+    }
+
+    private fun tryUnlock() {
+        val now = System.currentTimeMillis()
+        if (now < lockedUntil) {
+            pinHint.text = "Слишком много попыток. Подождите ${(lockedUntil - now) / 1000 + 1} с"
+            return
+        }
+        val salt = Base64.decode(prefs.getString("pin_salt", "") ?: "", Base64.NO_WRAP)
+        val ok = MessageDigest.isEqual(
+            hashPin(pinField.text.toString(), salt).toByteArray(),
+            (prefs.getString("pin_hash", "") ?: "").toByteArray()
+        )
+        pinField.setText("")
+        if (ok) {
+            failedPins = 0
+            unlockedResume()
+        } else {
+            failedPins++
+            if (failedPins >= 5) {
+                lockedUntil = now + 30_000L * (failedPins - 4)
+                pinHint.text = "Неверный PIN. Подождите ${30 * (failedPins - 4)} с"
+            } else {
+                pinHint.text = "Неверный PIN (осталось попыток: ${5 - failedPins})"
+            }
+        }
     }
 
     // ================================================================ сеть
@@ -329,7 +529,7 @@ class MainActivity : Activity() {
             conn.requestMethod = method
             conn.connectTimeout = 5000
             conn.readTimeout = 150_000
-            conn.setRequestProperty("X-Token", prefs.getString("token", "") ?: "")
+            conn.setRequestProperty("X-Token", prefs.getString("key", "") ?: "")
             if (body != null) {
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -338,7 +538,7 @@ class MainActivity : Activity() {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            if (code == 401) throw IOException("Неверный код доступа (⚙)")
+            if (code == 401) throw IOException("Ключ не подходит — отсканируйте QR заново (⚙)")
             if (code !in 200..299) throw IOException("Ошибка $code: $text")
             return JSONObject(text)
         } finally {

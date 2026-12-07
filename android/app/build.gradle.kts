@@ -29,3 +29,8 @@ android {
         jvmTarget = "17"
     }
 }
+
+dependencies {
+    // Сканер QR-кодов (камера + распознавание)
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+}

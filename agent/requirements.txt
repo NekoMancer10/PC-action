@@ -6,3 +6,4 @@ comtypes
 psutil
 mss
 pillow
+qrcode

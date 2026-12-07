@@ -52,7 +52,7 @@ log = logging.getLogger("agent")
 DEFAULT_CONFIG = {
     "host": "0.0.0.0",
     "port": 8765,
-    "token": "",                      # заполняется при первом запуске
+    "key": "",                        # случайный ключ, создаётся при первом запуске
     "ollama_url": "http://127.0.0.1:11434",
     "model": "qwen3.5:9b",
     "keep_alive": "3m",              # через сколько выгружать модель из видеопамяти
@@ -60,15 +60,27 @@ DEFAULT_CONFIG = {
 }
 
 
+CONFIG_PATH = BASE / "config.json"
+
+
+def save_config(cfg: dict):
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def new_key() -> str:
+    import secrets
+    return secrets.token_urlsafe(32)  # 256 бит, вводить руками не нужно — передаётся QR-кодом
+
+
 def load_config() -> dict:
-    path = BASE / "config.json"
     cfg = dict(DEFAULT_CONFIG)
-    if path.exists():
-        cfg.update(json.loads(path.read_text(encoding="utf-8")))
-    if not cfg["token"]:
-        import secrets
-        cfg["token"] = secrets.token_hex(4)  # 8 символов, удобно вводить на телефоне
-        path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    if CONFIG_PATH.exists():
+        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+    cfg.pop("token", None)  # старый короткий код из первой версии
+    if "--new-key" in sys.argv or len(cfg.get("key") or "") < 32:
+        cfg["key"] = new_key()
+        print("Создан новый ключ. Старые подключения телефонов больше не работают.")
+    save_config(cfg)
     return cfg
 
 
@@ -309,8 +321,9 @@ app = FastAPI(title="PC Agent")
 
 
 def check_token(x_token: str = Header(default="")):
-    if x_token != CFG["token"]:
-        raise HTTPException(status_code=401, detail="bad token")
+    import hmac
+    if not hmac.compare_digest(x_token.encode(), CFG["key"].encode()):
+        raise HTTPException(status_code=401, detail="bad key")
 
 
 class ChatIn(BaseModel):
@@ -420,12 +433,33 @@ def local_ips() -> list[str]:
     return sorted(ips) or ["127.0.0.1"]
 
 
-if __name__ == "__main__":
-    print("=" * 50)
+def print_pairing_qr():
+    """QR-код для приложения: адрес агента + ключ."""
+    url = f"http://{local_ips()[0]}:{CFG['port']}"
+    payload = json.dumps({"app": "pcagent", "url": url, "key": CFG["key"]}, separators=(",", ":"))
+    print("=" * 56)
     print(" PC Agent запущен")
-    for ip in local_ips():
-        print(f" Адрес для приложения: http://{ip}:{CFG['port']}")
-    print(f" Код доступа:          {CFG['token']}")
-    print(f" Модель:               {CFG['model']}")
-    print("=" * 50)
+    print(f" Адрес:  {url}")
+    print(f" Модель: {CFG['model']}")
+    print("=" * 56)
+    try:
+        import qrcode
+        qr = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_L)
+        qr.add_data(payload)
+        qr.make(fit=True)
+        print(" Отсканируйте в приложении (⚙ → Сканировать QR):\n")
+        qr.print_ascii(invert=True)
+    except ImportError:
+        print(" Библиотека qrcode не установлена: запустите setup.bat ещё раз.")
+    print(" Никому не показывайте этот QR: он даёт доступ к компьютеру.")
+    print(" Сменить ключ и отключить все телефоны: new_key.bat")
+    print("=" * 56)
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    print_pairing_qr()
     uvicorn.run(app, host=CFG["host"], port=CFG["port"], log_level="warning")
