@@ -56,7 +56,7 @@ DEFAULT_CONFIG = {
     "ollama_url": "http://127.0.0.1:11434",
     "model": "qwen3.5:9b",
     "keep_alive": "3m",              # через сколько выгружать модель из видеопамяти
-    "history_turns": 6,              # сколько последних реплик помнить
+    "history_turns": 4,              # сколько последних просьб помнить
 }
 
 
@@ -230,10 +230,12 @@ SYSTEM_PROMPT = """Ты — агент, который управляет Window
 Правила:
 - Выполняй просьбы ТОЛЬКО через инструменты. Можно вызвать несколько инструментов за раз.
 - Если ни один инструмент не подходит — вызови report_missing. Не выдумывай инструменты.
+- КАЖДУЮ просьбу выполняй заново вызовом инструмента, даже если похожая уже была.
+  Никогда не пиши «сделано» или «звук включён» без вызова инструмента — это обман пользователя.
 - Если просьба непонятна, коротко переспроси (без вызова инструментов).
 - Отвечай очень коротко, по-русски."""
 
-HISTORY: list[dict] = []
+TURNS: list[list[dict]] = []  # последние ходы: [user, assistant(tool_calls), tool, ...]
 HISTORY_LOCK = threading.Lock()
 
 
@@ -278,7 +280,7 @@ def parse_text_tool_calls(content: str, tools: dict) -> list:
 def handle_chat(text: str) -> dict:
     tools = REGISTRY.all()
     with HISTORY_LOCK:
-        history = list(HISTORY[-CFG["history_turns"] * 2:])
+        history = [m for t in TURNS[-CFG["history_turns"]:] for m in t]
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history,
                 {"role": "user", "content": text}]
 
@@ -298,6 +300,10 @@ def handle_chat(text: str) -> dict:
         elif msg.get("content"):
             log.info("model answered without tools: %s", msg["content"][:300])
     lines, images, done = [], [], []
+    turn = [{"role": "user", "content": text}]
+    if calls:
+        turn.append({"role": "assistant", "content": "",
+                     "tool_calls": [{"function": c.get("function", {})} for c in calls]})
 
     for call in calls:
         fn = call.get("function", {})
@@ -311,6 +317,7 @@ def handle_chat(text: str) -> dict:
         if name == "report_missing":
             save_request(text, args.get("needed_function", text))
             lines.append("Увы, но такой функции нет. Записал запрос — добавлю её.")
+            turn.append({"role": "tool", "content": "Функции нет, запрос записан."})
             continue
         tool = tools.get(name)
         if not tool:
@@ -320,6 +327,7 @@ def handle_chat(text: str) -> dict:
         log.info("run %s %s", name, args)
         res = run_tool(tool, args)
         log.info("result %s: %s", name, res.get("text"))
+        turn.append({"role": "tool", "content": res.get("text") or "Готово."})
         if res.get("text"):
             lines.append(res["text"])
         if res.get("image_b64"):
@@ -333,11 +341,11 @@ def handle_chat(text: str) -> dict:
     else:
         reply = "\n".join(dict.fromkeys(lines)) or "Готово."
 
+    if not calls:
+        turn.append({"role": "assistant", "content": reply})
     with HISTORY_LOCK:
-        HISTORY.append({"role": "user", "content": text})
-        HISTORY.append({"role": "assistant",
-                        "content": reply if not done else f"{reply} (вызвано: {', '.join(done)})"})
-        del HISTORY[:-CFG["history_turns"] * 2]
+        TURNS.append(turn)
+        del TURNS[:-CFG["history_turns"]]
 
     log.info("reply: %s", reply[:300])
     return {"reply": reply, "images": images}
