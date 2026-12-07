@@ -1,9 +1,10 @@
-name: Build APK
+name: Build release
 
 on:
   push:
     paths:
       - "android/**"
+      - "agent/**"
       - ".github/workflows/build-apk.yml"
   workflow_dispatch:
 
@@ -40,6 +41,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk PCAgent.apk
+          cp README.md agent/README.md
+          (cd agent && zip -r ../PCAgent-PC.zip . -x '*.gitkeep' -x '__pycache__/*')
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest PCAgent.apk --title "PC Agent (последняя сборка)" \
-            --notes "Сборка из коммита ${GITHUB_SHA::7}" --latest
+          gh release create latest PCAgent.apk PCAgent-PC.zip --title "PC Agent (последняя сборка)" \
+            --notes "Сборка из коммита ${GITHUB_SHA::7}. PCAgent.apk — на телефон, PCAgent-PC.zip — на компьютер (распаковать, setup.bat, затем start.bat)." --latest
