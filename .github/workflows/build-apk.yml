@@ -44,5 +44,5 @@ jobs:
           cp README.md agent/README.md
           (cd agent && zip -r ../PCAgent-PC.zip . -x '*.gitkeep' -x '__pycache__/*')
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest PCAgent.apk PCAgent-PC.zip --title "PC Agent (последняя сборка)" \
-            --notes "Сборка из коммита ${GITHUB_SHA::7}. PCAgent.apk — на телефон, PCAgent-PC.zip — на компьютер (распаковать, setup.bat, затем start.bat)." --latest
+          gh release create latest PCAgent.apk PCAgent-PC.zip --title "PC Agent (latest build)" \
+            --notes "Build of commit ${GITHUB_SHA::7}. PCAgent.apk goes on your phone; PCAgent-PC.zip goes on your PC (extract, run setup.bat, then start.bat)." --latest

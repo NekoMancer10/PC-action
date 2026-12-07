@@ -1,46 +1,105 @@
 # PC Agent
 
-Управление компьютером с телефона через локальную модель.
+🇬🇧 English · 🇷🇺 [Русский](README.ru.md)
+
+Control your Windows PC from your phone with plain-language commands, powered by a **local** LLM.
+No cloud, no subscriptions: the model runs on your own GPU through [Ollama](https://ollama.com),
+and commands never leave your home network.
+
+> "make it quieter", "next track", "what's playing?", "how hot is the CPU?", "shut down in an hour"
 
 ```
-Телефон (APK)  --Wi-Fi-->  agent.py на ПК  -->  Ollama (Qwen)  -->  tools/*.py
-                                   └── нет функции → requests/ → Claude пишет tools_pending/ → «Включить» в приложении
+Android app  ──Wi-Fi──▶  agent.py on the PC  ──▶  Ollama (Qwen 3.5)  ──▶  tools/*.py
+                              │
+                              └─ no matching tool → saved to requests/ → a new tool is written
+                                 into tools_pending/ → you tap "Enable" in the app
 ```
 
-## 1. Агент на ПК (Windows)
+## Features
 
-1. Установить [Python 3.11+](https://www.python.org/downloads/) (галочка «Add to PATH») и [Ollama](https://ollama.com/download).
-2. Скопировать папку `agent` куда удобно, например `C:\Users\<вы>\PCAgent`.
-3. Запустить `setup.bat` — поставит библиотеки и скачает модель `qwen3.5:9b` (~6.6 ГБ).
-4. Запустить `start.bat`. В окне появится **QR-код** со случайным ключом доступа.
-   При первом запуске Windows спросит про брандмауэр — разрешить для **частных сетей**.
-5. Потеряли телефон или показали QR кому-то — `new_key.bat`: создаст новый ключ,
-   все старые подключения перестанут работать.
+| | |
+|---|---|
+| 🎵 **Media** | play/pause, next/previous track, what's playing (any player: YouTube Music, Spotify…) |
+| 🔊 **Volume** | set, louder/quieter, mute |
+| 🌡 **Hardware** | CPU/GPU temperature, fan RPM, clocks, power, CPU/RAM load |
+| ⏻ **Power** | sleep, lock, shutdown timer and cancel |
+| 🖥 **Screen & apps** | screenshot, list open apps, close an app |
+| ⚡ **Quick buttons** | one-tap actions that skip the model entirely and run instantly |
 
-Настройки — `config.json` (создаётся при первом запуске): модель, порт, ключ,
-`keep_alive` — через сколько простоя модель полностью выгружается из памяти (по умолчанию 30 с).
-Если 9B тормозит — `ollama pull qwen3.5:4b` и поменять `model` в `config.json`.
+Everything the model can do is an explicit Python function in `agent/tools/`.
+It cannot run arbitrary commands.
 
-## 2. Приложение (APK)
+## Safety
 
-Собирается GitHub бесплатно:
+- **Random 256-bit key**, generated on first start and transferred to the phone by **QR code**.
+  `new_key.bat` rotates it and unpairs every phone.
+- **PIN lock** in the app, asked every time you return to it; growing lockout after 5 wrong tries.
+- **Confirmation for destructive actions**: sleep, shutdown and closing apps only run after you tap
+  **Yes** in the app, so a misunderstood command can't turn off your PC.
+- **New tools need your approval**: they wait in `tools_pending/` until you tap **Enable**.
+- Works only inside your local network (plain HTTP on port 8765 by default).
 
-1. Создать репозиторий на GitHub и залить в него всю эту папку (`android/`, `.github/`, ...).
-2. Вкладка **Actions** → «Build APK» → дождаться зелёной галочки (~5 мин).
-3. Внизу страницы сборки, **Artifacts** → `PCAgent-apk` → скачать zip, внутри `app-debug.apk`.
-4. Перекинуть на телефон, установить (разрешить установку из неизвестных источников).
-5. В приложении ⚙ → «Сканировать QR» → навести на QR в окне агента.
-6. Придумать PIN — он спрашивается при каждом открытии приложения.
-   5 неверных попыток — пауза 30 с и дольше. Забыли PIN — «Отвязать телефон» и снова QR.
+## Setup
 
-## Функции из коробки
+### 1. The agent on your PC (Windows 10/11)
 
-пауза/плей, след./пред. трек, громкость (уст./±/узнать), mute, сон, блокировка,
-выключение по таймеру и отмена, скриншот, список программ, закрыть программу.
+1. Install [Python 3.11+](https://www.python.org/downloads/) (tick **Add to PATH**) and Ollama:
+   `winget install Ollama.Ollama`
+2. Download **`PCAgent-PC.zip`** from the [latest release](../../releases/tag/latest)
+   and **extract it** to any folder (don't run it from inside the zip).
+3. Run `setup.bat` once: it installs the Python packages into a local `.venv` and downloads the
+   `qwen3.5:9b` model (~6.6 GB).
+4. Run `start.bat`. A **QR code** appears in the console.
+   On the first start, allow the Windows Firewall prompt for **private networks**.
 
-## Новые функции
+### 2. The app on your phone (Android 8+)
 
-Просите в приложении что угодно. Если функции нет — запрос ляжет в `agent/requests/`.
-Потом скажите Claude «проверь запросы агента»: он напишет функцию в `tools_pending/`,
-а в приложении появится карточка «Новая функция» с кнопкой **Включить**.
-Формат функций — в `agent/TOOL_GUIDE.md`.
+1. Download **`PCAgent.apk`** from the [latest release](../../releases/tag/latest) and install it.
+2. ⚙ → **Scan QR** → point the camera at the console.
+3. Choose a PIN. Done.
+
+## Configuration
+
+`agent/config.json` is created on first start:
+
+| key | default | meaning |
+|---|---|---|
+| `model` | `qwen3.5:9b` | any Ollama model with tool calling; `qwen3.5:4b` uses half the VRAM |
+| `keep_alive` | `30s` | idle time before the model is fully unloaded from VRAM/RAM (keeps games happy) |
+| `port` | `8765` | port the phone connects to |
+| `history_turns` | `4` | how many recent requests the model remembers |
+
+Optional: run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
+as administrator with **Options → Remote Web Server** enabled to get CPU clocks and voltages too.
+On ASUS laptops CPU temperature and fan speeds are read directly from the ASUS driver, like G-Helper does.
+
+## Adding tools
+
+A tool is a small Python file in `agent/tools/` — see [`agent/TOOL_GUIDE.md`](agent/TOOL_GUIDE.md):
+
+```python
+TOOLS = [{
+    "name": "set_volume",
+    "description": "Set the system volume in percent",
+    "parameters": {"type": "object",
+                   "properties": {"percent": {"type": "integer"}},
+                   "required": ["percent"]},
+    "run": set_volume,
+    # "confirm": "Shut down in {minutes} min",   # ask for Yes/No in the app first
+}]
+```
+
+The agent picks up new and changed tools without a restart, installs missing packages from
+`requirements.txt`, and restarts itself when `agent.py` is updated.
+
+## Building
+
+The APK and the PC archive are built by GitHub Actions on every push to `main` and published
+to the [`latest` release](../../releases/tag/latest). The Android app is plain Kotlin with no UI
+frameworks; QR scanning uses Google Play services' code scanner (no camera permission needed).
+
+```
+agent/      Python agent (FastAPI + Ollama)
+android/    Android app (Kotlin)
+.github/    build & release workflow
+```

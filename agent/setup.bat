@@ -1,19 +1,19 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-echo === Установка PC Agent ===
+echo === PC Agent setup ===
 python -m venv .venv || goto :err
 call .venv\Scripts\activate.bat
 python -m pip install --upgrade pip
 pip install -r requirements.txt || goto :err
 echo.
-echo === Скачиваю модель (около 6.6 ГБ) ===
-ollama pull qwen3.5:9b || echo Не получилось: установите Ollama с ollama.com и запустите setup.bat ещё раз.
+echo === Downloading the model (about 6.6 GB) ===
+ollama pull qwen3.5:9b || echo Failed: install Ollama from ollama.com (or: winget install Ollama.Ollama) and run setup.bat again.
 echo.
-echo Готово. Запускайте start.bat
+echo Done. Now run start.bat
 pause
 exit /b 0
 :err
-echo Ошибка установки. Проверьте, что установлен Python 3.11+.
+echo Setup failed. Make sure Python 3.11+ is installed and added to PATH.
 pause
 exit /b 1

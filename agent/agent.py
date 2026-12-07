@@ -79,7 +79,7 @@ def load_config() -> dict:
     cfg.pop("token", None)  # старый короткий код из первой версии
     if "--new-key" in sys.argv or len(cfg.get("key") or "") < 32:
         cfg["key"] = new_key()
-        print("Создан новый ключ. Старые подключения телефонов больше не работают.")
+        print("New access key created. Previously paired phones no longer work.")
     save_config(cfg)
     return cfg
 
@@ -524,21 +524,21 @@ def print_pairing_qr():
     url = f"http://{local_ips()[0]}:{CFG['port']}"
     payload = json.dumps({"app": "pcagent", "url": url, "key": CFG["key"]}, separators=(",", ":"))
     print("=" * 56)
-    print(" PC Agent запущен")
-    print(f" Адрес:  {url}")
-    print(f" Модель: {CFG['model']}")
+    print(" PC Agent is running")
+    print(f" Address: {url}")
+    print(f" Model:   {CFG['model']}")
     print("=" * 56)
     try:
         import qrcode
         qr = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_L)
         qr.add_data(payload)
         qr.make(fit=True)
-        print(" Отсканируйте в приложении (⚙ → Сканировать QR):\n")
+        print(" Scan this in the phone app (⚙ → Scan QR):\n")
         qr.print_ascii(invert=True)
     except ImportError:
-        print(" Библиотека qrcode не установлена: запустите setup.bat ещё раз.")
-    print(" Никому не показывайте этот QR: он даёт доступ к компьютеру.")
-    print(" Сменить ключ и отключить все телефоны: new_key.bat")
+        print(" The qrcode package is missing: run setup.bat again.")
+    print(" Do not show this QR to anyone: it grants access to this PC.")
+    print(" To change the key and unpair all phones: new_key.bat")
     print("=" * 56)
 
 
@@ -547,21 +547,21 @@ def warm_up_model():
     try:
         tags = requests.get(f"{CFG['ollama_url']}/api/tags", timeout=5).json()
     except Exception:
-        print(" ⚠ Ollama не отвечает. Установите её (winget install Ollama.Ollama) и запустите.")
+        print(" ⚠ Ollama is not responding. Install it (winget install Ollama.Ollama) and start it.")
         return
     names = {m.get("name") for m in tags.get("models", [])}
     if CFG["model"] not in names and f"{CFG['model']}:latest" not in names:
-        print(f" ⚠ Модель {CFG['model']} не скачана. Выполните: ollama pull {CFG['model']}")
+        print(f" ⚠ Model {CFG['model']} is not downloaded. Run: ollama pull {CFG['model']}")
         return
-    print(f" Загружаю модель {CFG['model']} в память…", flush=True)
+    print(f" Loading model {CFG['model']} into memory…", flush=True)
     t = dt.datetime.now()
     try:
         requests.post(f"{CFG['ollama_url']}/api/generate",
                       json={"model": CFG["model"], "prompt": "", "keep_alive": CFG["keep_alive"]},
                       timeout=600)
-        print(f" Модель готова за {(dt.datetime.now() - t).seconds} с.")
+        print(f" Model ready in {(dt.datetime.now() - t).seconds} s.")
     except Exception as e:
-        print(f" ⚠ Модель не загрузилась: {e}")
+        print(f" ⚠ Model failed to load: {e}")
 
 
 def ensure_requirements():
@@ -579,7 +579,7 @@ def ensure_requirements():
         except md.PackageNotFoundError:
             missing.append(line.strip())
     if missing:
-        print(f" Доставляю пакеты: {', '.join(missing)}", flush=True)
+        print(f" Installing missing packages: {', '.join(missing)}", flush=True)
         r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing])
         log.info("pip install %s -> %s", missing, r.returncode)
 
@@ -596,7 +596,7 @@ def watch_self_updates():
                 time.sleep(1)  # дать файлу дописаться
                 compile(me.read_text(encoding="utf-8"), str(me), "exec")  # не перезапускаться на битом файле
                 log.info("agent.py обновлён — перезапуск")
-                print("\n*** agent.py обновлён, перезапускаюсь ***\n", flush=True)
+                print("\n*** agent.py updated, restarting ***\n", flush=True)
                 os._exit(3)
         except SyntaxError as e:
             log.error("новый agent.py с ошибкой, остаюсь на старой версии: %s", e)
