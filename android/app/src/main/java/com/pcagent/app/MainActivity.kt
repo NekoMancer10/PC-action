@@ -544,7 +544,7 @@ class MainActivity : Activity() {
         try {
             conn.requestMethod = method
             conn.connectTimeout = 5000
-            conn.readTimeout = 150_000
+            conn.readTimeout = 320_000
             conn.setRequestProperty("X-Token", prefs.getString("key", "") ?: "")
             if (body != null) {
                 conn.doOutput = true

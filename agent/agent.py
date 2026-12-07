@@ -249,7 +249,7 @@ def ask_model(messages: list, tools: list) -> dict:
             "keep_alive": CFG["keep_alive"],
             "options": {"temperature": 0.1},
         },
-        timeout=(5, 120),  # 5 с на подключение к Ollama, 120 с на ответ
+        timeout=(5, 300),  # 5 с на подключение к Ollama, до 5 мин на ответ (первая загрузка модели)
     )
     r.raise_for_status()
     return r.json()["message"]
@@ -267,7 +267,7 @@ def handle_chat(text: str) -> dict:
     except (requests.ConnectionError, requests.Timeout):
         return {"reply": "Не могу достучаться до Ollama. Она установлена и запущена?", "images": []}
     except Exception as e:
-        log.error("model error: %s", traceback.format_exc())
+        log.error("model error: %s", e)
         return {"reply": f"Ошибка модели: {e}", "images": []}
 
     calls = msg.get("tool_calls") or []
@@ -456,10 +456,33 @@ def print_pairing_qr():
     print("=" * 56)
 
 
+def warm_up_model():
+    """Проверить Ollama и заранее загрузить модель в память, чтобы первый запрос не висел."""
+    try:
+        tags = requests.get(f"{CFG['ollama_url']}/api/tags", timeout=5).json()
+    except Exception:
+        print(" ⚠ Ollama не отвечает. Установите её (winget install Ollama.Ollama) и запустите.")
+        return
+    names = {m.get("name") for m in tags.get("models", [])}
+    if CFG["model"] not in names and f"{CFG['model']}:latest" not in names:
+        print(f" ⚠ Модель {CFG['model']} не скачана. Выполните: ollama pull {CFG['model']}")
+        return
+    print(f" Загружаю модель {CFG['model']} в память…", flush=True)
+    t = dt.datetime.now()
+    try:
+        requests.post(f"{CFG['ollama_url']}/api/generate",
+                      json={"model": CFG["model"], "prompt": "", "keep_alive": CFG["keep_alive"]},
+                      timeout=600)
+        print(f" Модель готова за {(dt.datetime.now() - t).seconds} с.")
+    except Exception as e:
+        print(f" ⚠ Модель не загрузилась: {e}")
+
+
 if __name__ == "__main__":
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
     print_pairing_qr()
+    threading.Thread(target=warm_up_model, daemon=True).start()
     uvicorn.run(app, host=CFG["host"], port=CFG["port"], log_level="warning")
