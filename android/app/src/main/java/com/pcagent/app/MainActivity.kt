@@ -629,9 +629,15 @@ class MainActivity : Activity() {
             val st = http("GET", "/status")
             val tools = st.optJSONArray("tools")?.length() ?: 0
             val pending = st.optJSONArray("pending") ?: JSONArray()
+            val ollamaStarting = st.optString("ollama") == "starting"
             runOnUiThread {
-                statusView.text = "🟢 ${st.optString("model")} · функций: $tools"
+                statusView.text = if (ollamaStarting)
+                    "🟡 запускаю Ollama… · функций: $tools"
+                else
+                    "🟢 ${st.optString("model")} · функций: $tools"
                 renderPending(pending)
+                // агент поднимает Ollama в фоне — проверим ещё раз через 5 секунд
+                if (ollamaStarting) statusView.postDelayed({ refreshStatus() }, 5000)
             }
         }
     }

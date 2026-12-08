@@ -247,6 +247,57 @@ TURNS: list[list[dict]] = []  # последние ходы: [user, assistant(to
 HISTORY_LOCK = threading.Lock()
 
 
+# ---------------------------------------------------------------- Ollama autostart
+
+OLLAMA_LOCK = threading.Lock()
+
+
+def ollama_alive(timeout: float = 2) -> bool:
+    try:
+        requests.get(f"{CFG['ollama_url']}/api/tags", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def start_ollama() -> bool:
+    """Запустить Ollama: приложение в трее, а если его нет — `ollama serve` без окна."""
+    import subprocess
+    flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: живёт отдельно от агента
+    app_exe = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
+    try:
+        if app_exe.exists():
+            subprocess.Popen([str(app_exe)], creationflags=flags, close_fds=True)
+        elif shutil.which("ollama"):
+            subprocess.Popen([shutil.which("ollama"), "serve"], creationflags=flags, close_fds=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            return False
+    except Exception as e:
+        log.error("could not start Ollama: %s", e)
+        return False
+    log.info("Ollama was not running — started it")
+    return True
+
+
+def ensure_ollama(wait: float = 30) -> str:
+    """'running' | 'started' | 'starting' | 'missing'. wait=0 — не ждать запуска."""
+    if ollama_alive():
+        return "running"
+    with OLLAMA_LOCK:
+        if ollama_alive(timeout=1):
+            return "running"
+        if not start_ollama():
+            return "missing"
+        import time
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            time.sleep(0.5)
+            if ollama_alive(timeout=1):
+                return "started"
+        return "starting"
+
+
 def ask_model(messages: list, tools: list) -> dict:
     r = requests.post(
         f"{CFG['ollama_url']}/api/chat",
@@ -292,6 +343,11 @@ def handle_chat(text: str) -> dict:
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history,
                 {"role": "user", "content": text}]
 
+    state = ensure_ollama(wait=30)
+    if state == "missing":
+        return {"reply": "Ollama не установлена: winget install Ollama.Ollama", "images": []}
+    if state == "started":
+        log.info("Ollama is up, continuing")
     try:
         msg = ask_model(messages, ollama_tool_specs(tools))
     except (requests.ConnectionError, requests.Timeout):
@@ -433,8 +489,15 @@ def ping():
 @app.get("/status", dependencies=[Depends(check_token)])
 def status():
     tools = REGISTRY.all()
+    # телефон подключился — проверить Ollama и, если она не запущена, поднять её в фоне
+    if ollama_alive(timeout=1):
+        ollama = "running"
+    else:
+        threading.Thread(target=ensure_ollama, kwargs={"wait": 30}, daemon=True).start()
+        ollama = "starting"
     return {
         "model": CFG["model"],
+        "ollama": ollama,
         "tools": [{"name": t["name"], "description": t["description"]} for t in tools.values()],
         "broken": REGISTRY.errors,
         "pending": describe_pending(),
@@ -544,10 +607,16 @@ def print_pairing_qr():
 
 def warm_up_model():
     """Проверить Ollama и заранее загрузить модель в память, чтобы первый запрос не висел."""
+    state = ensure_ollama(wait=30)
+    if state == "missing":
+        print(" ⚠ Ollama is not installed: winget install Ollama.Ollama")
+        return
+    if state == "started":
+        print(" Ollama was not running — started it.", flush=True)
     try:
         tags = requests.get(f"{CFG['ollama_url']}/api/tags", timeout=5).json()
     except Exception:
-        print(" ⚠ Ollama is not responding. Install it (winget install Ollama.Ollama) and start it.")
+        print(" ⚠ Ollama is not responding.")
         return
     names = {m.get("name") for m in tags.get("models", [])}
     if CFG["model"] not in names and f"{CFG['model']}:latest" not in names:
