@@ -613,5 +613,9 @@ if __name__ == "__main__":
     except Exception:
         pass
     print_pairing_qr()
+    log.info("start: http://%s:%s, model %s", local_ips()[0], CFG["port"], CFG["model"])
+    # ошибки сервера (например, порт занят вторым агентом) — тоже в logs/agent.log
+    for name in ("uvicorn.error", "uvicorn"):
+        logging.getLogger(name).addHandler(logging.FileHandler(LOGS_DIR / "agent.log", encoding="utf-8"))
     threading.Thread(target=warm_up_model, daemon=True).start()
     uvicorn.run(app, host=CFG["host"], port=CFG["port"], log_level="warning")
