@@ -605,7 +605,23 @@ def watch_self_updates():
             pass
 
 
+def port_is_free(port: int) -> bool:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+
+
 if __name__ == "__main__":
+    if not port_is_free(CFG["port"]):
+        msg = (f"Port {CFG['port']} is busy: another PC Agent is probably already running. "
+               f"Close the other agent window (or change \"port\" in config.json).")
+        log.error(msg)
+        print("\n ⚠ " + msg + "\n", flush=True)
+        os._exit(2)  # не 3: start.bat не должен перезапускать в цикле
     ensure_requirements()
     threading.Thread(target=watch_self_updates, daemon=True).start()
     try:
@@ -618,4 +634,8 @@ if __name__ == "__main__":
     for name in ("uvicorn.error", "uvicorn"):
         logging.getLogger(name).addHandler(logging.FileHandler(LOGS_DIR / "agent.log", encoding="utf-8"))
     threading.Thread(target=warm_up_model, daemon=True).start()
-    uvicorn.run(app, host=CFG["host"], port=CFG["port"], log_level="warning")
+    try:
+        uvicorn.run(app, host=CFG["host"], port=CFG["port"], log_level="warning")
+    finally:
+        sys.stdout.flush()
+        os._exit(1)  # мгновенный выход: иначе Python может аварийно завершиться с кодом 3 из-за фоновых потоков
